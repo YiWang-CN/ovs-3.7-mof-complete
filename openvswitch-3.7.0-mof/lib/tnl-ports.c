@@ -36,6 +36,11 @@
 static struct ovs_mutex mutex = OVS_MUTEX_INITIALIZER;
 static struct classifier cls;   /* Tunnel ports. */
 
+//==== MOF tunnel key begin ====
+/* Tunnel port rules are stored in MOF key layout. */
+BUILD_ASSERT_DECL(sizeof(struct flow_mof) == sizeof(struct flow));
+//==== MOF tunnel key end ====
+
 struct ip_device {
     struct netdev *dev;
     struct eth_addr mac;
@@ -100,6 +105,41 @@ tnl_port_init_flow(struct flow *flow, struct eth_addr mac,
     flow->tp_dst = tp_port;
 }
 
+//==== MOF tunnel key begin ====
+/* Builds the classifier key for a tunnel port in MOF layout.  The MOF
+ * parser stores the EtherType, addresses and L4 ports at different
+ * offsets than struct flow, so they must be written through
+ * struct flow_mof. */
+static void
+tnl_port_init_flow_mof(struct flow *flow, struct eth_addr mac,
+                       struct in6_addr *addr, uint8_t nw_proto,
+                       ovs_be16 tp_port)
+{
+    struct flow_mof flow_mof;
+
+    memset(&flow_mof, 0, sizeof flow_mof);
+    memcpy(flow_mof.mac_dst, &mac, sizeof mac);
+
+    if (IN6_IS_ADDR_V4MAPPED(addr)) {
+        ovs_be16 eth_type_ip = htons(ETH_TYPE_IP);
+        ovs_be32 nw_dst = in6_addr_get_mapped_ipv4(addr);
+
+        memcpy(flow_mof.dl_type, &eth_type_ip, sizeof eth_type_ip);
+        memcpy(flow_mof.ip_daddr_e, &nw_dst, sizeof nw_dst);
+        memcpy(flow_mof.ipv4_e_type, &nw_proto, sizeof nw_proto);
+    } else {
+        ovs_be16 eth_type_ipv6 = htons(ETH_TYPE_IPV6);
+
+        memcpy(flow_mof.dl_type, &eth_type_ipv6, sizeof eth_type_ipv6);
+        memcpy(flow_mof.ipv6_dst_e, addr, sizeof *addr);
+        memcpy(flow_mof.ipv6_e_type, &nw_proto, sizeof nw_proto);
+    }
+    memcpy(flow_mof.udp_dest, &tp_port, sizeof tp_port);
+
+    memcpy(flow, &flow_mof, sizeof flow_mof);
+}
+//==== MOF tunnel key end ====
+
 static void
 map_insert(odp_port_t port, struct eth_addr mac, struct in6_addr *addr,
            uint8_t nw_proto, ovs_be16 tp_port, const char dev_name[])
@@ -147,6 +187,60 @@ map_insert(odp_port_t port, struct eth_addr mac, struct in6_addr *addr,
     }
 }
 
+//==== MOF tunnel key begin ====
+static void
+map_insert_mof(odp_port_t port, struct eth_addr mac, struct in6_addr *addr,
+               uint8_t nw_proto, ovs_be16 tp_port, const char dev_name[])
+{
+    const struct cls_rule *cr;
+    struct tnl_port_in *p;
+    struct match match;
+    struct flow_mof masks;
+
+    memset(&match, 0, sizeof match);
+    tnl_port_init_flow_mof(&match.flow, mac, addr, nw_proto, tp_port);
+
+    do {
+        cr = classifier_lookup(&cls, OVS_VERSION_MAX, &match.flow, NULL, NULL);
+        p = tnl_port_cast(cr);
+        /* Try again if the rule was released before we get the reference. */
+    } while (p && !ovs_refcount_try_ref_rcu(&p->ref_cnt));
+
+    if (!p) {
+        p = xzalloc(sizeof *p);
+        p->portno = port;
+
+        memset(&masks, 0, sizeof masks);
+        memset(masks.dl_type, 0xff, sizeof masks.dl_type);
+        /* XXX: No fragments support. */
+        masks.frag_off_e[0] = 0xe0;
+
+        /* 'tp_port' is zero for GRE and SRv6 tunnels. In this case it
+         * doesn't make sense to match on UDP port numbers. */
+        if (tp_port) {
+            memset(masks.udp_dest, 0xff, sizeof masks.udp_dest);
+            memset(masks.tcp_dest, 0xff, sizeof masks.tcp_dest);
+        }
+        if (IN6_IS_ADDR_V4MAPPED(addr)) {
+            masks.ipv4_e_type[0] = 0xff;
+            memset(masks.ip_daddr_e, 0xff, sizeof masks.ip_daddr_e);
+        } else {
+            masks.ipv6_e_type[0] = 0xff;
+            memset(masks.ipv6_dst_e, 0xff, sizeof masks.ipv6_dst_e);
+        }
+        memset(masks.vlan1_qid, 0xff, sizeof masks.vlan1_qid);
+        memset(masks.mac_dst, 0xff, sizeof masks.mac_dst);
+        memcpy(&match.wc.masks, &masks, sizeof masks);
+
+        cls_rule_init(&p->cr, &match, 0); /* Priority == 0. */
+        ovs_refcount_init(&p->ref_cnt);
+        ovs_strlcpy(p->dev_name, dev_name, sizeof p->dev_name);
+
+        classifier_insert_mof(&cls, &p->cr, OVS_VERSION_MIN, NULL, 0);
+    }
+}
+//==== MOF tunnel key end ====
+
 static void
 map_insert_ipdev__(struct ip_device *ip_dev, char dev_name[],
                    odp_port_t port, uint8_t nw_proto, ovs_be16 tp_port)
@@ -155,8 +249,10 @@ map_insert_ipdev__(struct ip_device *ip_dev, char dev_name[],
         int i;
 
         for (i = 0; i < ip_dev->n_addr; i++) {
-            map_insert(port, ip_dev->mac, &ip_dev->addr[i],
-                       nw_proto, tp_port, dev_name);
+            //==== MOF tunnel key begin ====
+            map_insert_mof(port, ip_dev->mac, &ip_dev->addr[i],
+                           nw_proto, tp_port, dev_name);
+            //==== MOF tunnel key end ====
         }
     }
 }
@@ -243,7 +339,9 @@ map_delete(struct eth_addr mac, struct in6_addr *addr,
     const struct cls_rule *cr;
     struct flow flow;
 
-    tnl_port_init_flow(&flow, mac, addr, nw_proto, tp_port);
+    //==== MOF tunnel key begin ====
+    tnl_port_init_flow_mof(&flow, mac, addr, nw_proto, tp_port);
+    //==== MOF tunnel key end ====
 
     cr = classifier_lookup(&cls, OVS_VERSION_MAX, &flow, NULL, NULL);
     tnl_port_unref(cr);
